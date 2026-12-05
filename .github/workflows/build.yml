@@ -1,0 +1,402 @@
+name: Build StrudAntiFreecam JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/antifreecam src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudAntiFreecam
+          version: 1.0.0
+          main: com.strudsen.antifreecam.StrudAntiFreecam
+          api-version: '1.21'
+          description: Detects Freecam interactions, Frozen-Scout behavior, and X-Ray mining, alerting OPs only
+          commands:
+            antifreecam:
+              description: Manage OP alerts and inspect player suspicion scores
+              usage: /antifreecam <toggle|check> [player]
+              aliases: [afc]
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudAntiFreecam</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/antifreecam/StrudAntiFreecam.java
+          package com.strudsen.antifreecam;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.event.ClickEvent;
+          import net.kyori.adventure.text.event.HoverEvent;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.FluidCollisionMode;
+          import org.bukkit.GameMode;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.Sound;
+          import org.bukkit.block.Block;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.player.PlayerInteractEvent;
+          import org.bukkit.event.player.PlayerMoveEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.util.RayTraceResult;
+          import org.bukkit.util.Vector;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.util.*;
+
+          public class StrudAntiFreecam extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+
+              private static final long FROZEN_THRESHOLD_MS = 4_000L;     // 4s completely frozen underground = possible Freecam scout
+              private static final long SCOUT_WINDOW_MS = 20_000L;        // 20s window after unfreezing
+              private static final long ALERT_COOLDOWN_MS = 8_000L;       // Prevent OP chat spam
+              private static final double MAX_SURVIVAL_REACH = 5.9;       // Max legit reach with slight lag buffer
+
+              private final Map<UUID, PlayerTracker> trackers = new HashMap<>();
+              private final Set<UUID> mutedOps = new HashSet<>();
+
+              private static final Set<Material> VALUABLE_ORES = EnumSet.of(
+                      Material.DIAMOND_ORE, Material.DEEPSLATE_DIAMOND_ORE,
+                      Material.ANCIENT_DEBRIS,
+                      Material.EMERALD_ORE, Material.DEEPSLATE_EMERALD_ORE
+              );
+
+              private static final Set<Material> BASE_CONTAINERS = EnumSet.of(
+                      Material.CHEST, Material.TRAPPED_CHEST, Material.BARREL,
+                      Material.SPAWNER, Material.HOPPER, Material.DISPENSER, Material.DROPPER
+              );
+
+              @Override
+              public void onEnable() {
+                  getServer().getPluginManager().registerEvents(this, this);
+                  if (getCommand("antifreecam") != null) {
+                      getCommand("antifreecam").setExecutor(this);
+                      getCommand("antifreecam").setTabCompleter(this);
+                  }
+                  getLogger().info("StrudAntiFreecam v1.0.0 enabled — OP-only Freecam & X-Ray alerts active.");
+              }
+
+              // ==================== 1. FROZEN BODY (FREECAM SCOUT) TRACKING ====================
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onPlayerMove(PlayerMoveEvent event) {
+                  Player p = event.getPlayer();
+                  if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
+
+                  Location from = event.getFrom();
+                  Location to = event.getTo();
+                  boolean moved = from.getX() != to.getX() || from.getY() != to.getY() || from.getZ() != to.getZ()
+                          || Math.abs(from.getYaw() - to.getYaw()) > 0.5f || Math.abs(from.getPitch() - to.getPitch()) > 0.5f;
+
+                  if (!moved) return;
+
+                  PlayerTracker tr = getTracker(p.getUniqueId());
+                  long now = System.currentTimeMillis();
+                  long frozenDuration = now - tr.lastMoveMs;
+
+                  // If player was completely frozen underground for >= 4s and suddenly moved/turned
+                  if (tr.lastMoveMs > 0 && frozenDuration >= FROZEN_THRESHOLD_MS && p.getLocation().getY() < 55) {
+                      tr.lastFrozenEndMs = now;
+                      tr.lastFrozenDurationMs = frozenDuration;
+                      tr.frozenScoutCount++;
+                  }
+                  tr.lastMoveMs = now;
+              }
+
+              // ==================== 2. THROUGH-WALL / REACH FREECAM INTERACT CHECK ====================
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onInteract(PlayerInteractEvent event) {
+                  Player p = event.getPlayer();
+                  if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
+                  if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+                  Block target = event.getClickedBlock();
+                  if (target == null) return;
+
+                  boolean isContainer = isBaseContainer(target.getType());
+                  if (!isContainer) return;
+
+                  checkLineOfSightAndReach(p, target, "FREECAM INTERACT (Container through wall/reach)");
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onBlockPlace(BlockPlaceEvent event) {
+                  Player p = event.getPlayer();
+                  if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
+                  checkLineOfSightAndReach(p, event.getBlockPlaced(), "FREECAM PLACE (Through wall/reach)");
+              }
+
+              // ==================== 3. BLOCK BREAK: FREECAM REACH + SCOUT-TO-ORE + X-RAY ====================
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onBlockBreak(BlockBreakEvent event) {
+                  Player p = event.getPlayer();
+                  if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
+
+                  Block block = event.getBlock();
+                  Material type = block.getType();
+                  PlayerTracker tr = getTracker(p.getUniqueId());
+                  long now = System.currentTimeMillis();
+
+                  // Check A: Breaking through solid walls or impossible reach
+                  checkLineOfSightAndReach(p, block, "FREECAM BREAK (Through wall/reach)");
+
+                  // Only run underground X-Ray / Freecam-Scout heuristics below Y=55
+                  if (block.getY() >= 55) return;
+
+                  tr.recentStoneMined++;
+
+                  // Check B: Valuable ore mining (Diamonds / Ancient Debris / Emeralds)
+                  if (VALUABLE_ORES.contains(type)) {
+                      // Count as a new vein if > 4 blocks away from last ore
+                      boolean newVein = tr.lastOreLoc == null
+                              || !tr.lastOreLoc.getWorld().equals(block.getWorld())
+                              || tr.lastOreLoc.distanceSquared(block.getLocation()) > 16.0;
+
+                      if (newVein) {
+                          tr.recentOreVeins.add(now);
+                          tr.recentOreVeins.removeIf(ts -> now - ts > 300_000L); // 5-minute rolling window
+                          tr.lastOreLoc = block.getLocation();
+
+                          // Freecam Scout -> Immediate Ore Vein
+                          if (now - tr.lastFrozenEndMs <= SCOUT_WINDOW_MS) {
+                              tr.suspicionScore += 3;
+                              flagOps(p, "FREECAM / X-RAY",
+                                      "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then immediately mined " + formatMat(type)
+                                              + " (VL: " + tr.suspicionScore + ")");
+                              tr.lastFrozenEndMs = 0L;
+                          } else if (tr.recentOreVeins.size() >= 4) {
+                              // 4+ separate diamond/debris veins in 5 minutes
+                              tr.suspicionScore += 2;
+                              flagOps(p, "X-RAY",
+                                      "Mined " + tr.recentOreVeins.size() + " separate " + formatMat(type) + " veins in 5m"
+                                              + " (VL: " + tr.suspicionScore + ")");
+                          }
+                      }
+                  }
+
+                  // Check C: Digging into hidden underground chests / spawners / shulkers right after freezing
+                  if (isBaseContainer(type) && (now - tr.lastFrozenEndMs <= SCOUT_WINDOW_MS)) {
+                      tr.suspicionScore += 4;
+                      flagOps(p, "FREECAM BASE-FINDER",
+                              "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then broke " + formatMat(type)
+                                      + " (VL: " + tr.suspicionScore + ")");
+                      tr.lastFrozenEndMs = 0L;
+                  }
+              }
+
+              private void checkLineOfSightAndReach(Player p, Block target, String reason) {
+                  Location eye = p.getEyeLocation();
+                  Location center = target.getLocation().add(0.5, 0.5, 0.5);
+                  double dist = eye.distance(center);
+
+                  if (dist > MAX_SURVIVAL_REACH) {
+                      PlayerTracker tr = getTracker(p.getUniqueId());
+                      tr.suspicionScore += 5;
+                      flagOps(p, reason, "Distance: " + String.format(Locale.US, "%.1f", dist) + " blocks (VL: " + tr.suspicionScore + ")");
+                      return;
+                  }
+
+                  if (dist > 2.2) {
+                      Vector dir = center.toVector().subtract(eye.toVector()).normalize();
+                      RayTraceResult ray = p.getWorld().rayTraceBlocks(eye, dir, dist, FluidCollisionMode.NEVER, true);
+                      if (ray != null && ray.getHitBlock() != null && !ray.getHitBlock().equals(target)) {
+                          Material blocker = ray.getHitBlock().getType();
+                          if (blocker.isOccluding() && blocker.isSolid()) {
+                              PlayerTracker tr = getTracker(p.getUniqueId());
+                              tr.suspicionScore += 5;
+                              flagOps(p, reason, "Blocked by " + formatMat(blocker) + " (VL: " + tr.suspicionScore + ")");
+                          }
+                      }
+                  }
+              }
+
+              private boolean isBaseContainer(Material mat) {
+                  return BASE_CONTAINERS.contains(mat) || mat.name().endsWith("SHULKER_BOX");
+              }
+
+              // ==================== OP-ONLY ALERT SYSTEM ====================
+
+              private void flagOps(Player suspect, String category, String details) {
+                  PlayerTracker tr = getTracker(suspect.getUniqueId());
+                  long now = System.currentTimeMillis();
+                  if (now - tr.lastAlertMs < ALERT_COOLDOWN_MS) return;
+                  tr.lastAlertMs = now;
+
+                  Location loc = suspect.getLocation();
+                  String coords = loc.getBlockX() + ", " + loc.getBlockY() + ", " + loc.getBlockZ() + " (" + loc.getWorld().getName() + ")";
+
+                  Component alert = Component.text("[AntiFreecam] ", NamedTextColor.DARK_RED, TextDecoration.BOLD)
+                          .append(Component.text(suspect.getName(), NamedTextColor.YELLOW, TextDecoration.BOLD))
+                          .append(Component.text(" flagged for ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                          .append(Component.text(category, NamedTextColor.RED, TextDecoration.BOLD))
+                          .append(Component.text(" — " + details + " ", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false))
+                          .append(Component.text("[TP]", NamedTextColor.AQUA, TextDecoration.BOLD)
+                                  .clickEvent(ClickEvent.runCommand("/tp " + suspect.getName()))
+                                  .hoverEvent(HoverEvent.showText(Component.text("Click to teleport to " + suspect.getName() + " at " + coords, NamedTextColor.GRAY))));
+
+                  for (Player online : Bukkit.getOnlinePlayers()) {
+                      if (online.isOp() && !mutedOps.contains(online.getUniqueId())) {
+                          online.sendMessage(alert);
+                          online.playSound(online.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.8f);
+                      }
+                  }
+                  getLogger().warning("[FLAG] " + suspect.getName() + " | " + category + " | " + details + " | " + coords);
+              }
+
+              // ==================== OP-ONLY COMMANDS ====================
+
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!(sender instanceof Player p) || !p.isOp()) {
+                      sender.sendMessage(Component.text("Only server OPs can use this command.", NamedTextColor.RED));
+                      return true;
+                  }
+                  if (args.length == 0) {
+                      p.sendMessage(Component.text("Usage: /antifreecam <toggle|check> [player]", NamedTextColor.YELLOW));
+                      return true;
+                  }
+                  switch (args[0].toLowerCase(Locale.ROOT)) {
+                      case "toggle" -> {
+                          if (mutedOps.remove(p.getUniqueId())) {
+                              p.sendMessage(Component.text("[AntiFreecam] OP alerts ENABLED.", NamedTextColor.GREEN));
+                          } else {
+                              mutedOps.add(p.getUniqueId());
+                              p.sendMessage(Component.text("[AntiFreecam] OP alerts MUTED.", NamedTextColor.YELLOW));
+                          }
+                      }
+                      case "check" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("Usage: /antifreecam check <player>", NamedTextColor.YELLOW));
+                              return true;
+                          }
+                          Player target = Bukkit.getPlayerExact(args[1]);
+                          if (target == null) {
+                              p.sendMessage(Component.text("Player not online.", NamedTextColor.RED));
+                              return true;
+                          }
+                          PlayerTracker tr = getTracker(target.getUniqueId());
+                          p.sendMessage(Component.text("✦ AntiFreecam Report: " + target.getName(), NamedTextColor.RED, TextDecoration.BOLD));
+                          p.sendMessage(Component.text("  • Suspicion VL: " + tr.suspicionScore, NamedTextColor.YELLOW));
+                          p.sendMessage(Component.text("  • Underground Frozen-Scouts: " + tr.frozenScoutCount, NamedTextColor.GRAY));
+                          p.sendMessage(Component.text("  • Valuable Ore Veins (5m): " + tr.recentOreVeins.size(), NamedTextColor.AQUA));
+                      }
+                      default -> p.sendMessage(Component.text("Usage: /antifreecam <toggle|check> [player]", NamedTextColor.YELLOW));
+                  }
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+                  if (!(sender instanceof Player p) || !p.isOp()) return List.of();
+                  List<String> out = new ArrayList<>();
+                  if (args.length == 1) {
+                      for (String s : List.of("toggle", "check")) if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
+                  } else if (args.length == 2 && args[0].equalsIgnoreCase("check")) {
+                      for (Player online : Bukkit.getOnlinePlayers()) {
+                          if (online.getName().toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(online.getName());
+                      }
+                  }
+                  return out;
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent event) {
+                  trackers.remove(event.getPlayer().getUniqueId());
+              }
+
+              private PlayerTracker getTracker(UUID uuid) {
+                  return trackers.computeIfAbsent(uuid, k -> new PlayerTracker());
+              }
+
+              private String formatMat(Material mat) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String part : mat.name().toLowerCase(Locale.ROOT).split("_")) {
+                      if (!part.isEmpty()) sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1)).append(" ");
+                  }
+                  return sb.toString().trim();
+              }
+
+              private static class PlayerTracker {
+                  long lastMoveMs = System.currentTimeMillis();
+                  long lastFrozenEndMs = 0L;
+                  long lastFrozenDurationMs = 0L;
+                  long lastAlertMs = 0L;
+                  int frozenScoutCount = 0;
+                  int suspicionScore = 0;
+                  int recentStoneMined = 0;
+                  Location lastOreLoc = null;
+                  final List<Long> recentOreVeins = new ArrayList<>();
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudAntiFreecam-1.0.0
+          path: target/StrudAntiFreecam-1.0.0.jar
