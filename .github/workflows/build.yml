@@ -19,14 +19,14 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudAntiFreecam
-          version: 1.0.0
+          version: 4.0.0
           main: com.strudsen.antifreecam.StrudAntiFreecam
           api-version: '1.21'
-          description: Detects Freecam interactions, Frozen-Scout behavior, and X-Ray mining, alerting OPs only
+          description: Pure OP-only Anti-Freecam, Base-Finder & X-Ray detection with automated buried Honeypot Traps
           commands:
             antifreecam:
-              description: Manage OP alerts and inspect player suspicion scores
-              usage: /antifreecam <toggle|check> [player]
+              description: Manage OP alerts, inspect suspects, and deploy buried Freecam traps
+              usage: /antifreecam <trap|bait|clearbait|check|toggle|reset> [player]
               aliases: [afc]
           EOF
 
@@ -37,7 +37,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudAntiFreecam</artifactId>
-              <version>1.0.0</version>
+              <version>4.0.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -84,11 +84,14 @@ jobs:
           import org.bukkit.Location;
           import org.bukkit.Material;
           import org.bukkit.Sound;
+          import org.bukkit.World;
           import org.bukkit.block.Block;
+          import org.bukkit.block.BlockFace;
           import org.bukkit.command.Command;
           import org.bukkit.command.CommandExecutor;
           import org.bukkit.command.CommandSender;
           import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.entity.Player;
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
@@ -104,17 +107,26 @@ jobs:
           import org.bukkit.util.Vector;
           import org.jetbrains.annotations.NotNull;
 
+          import java.io.File;
+          import java.io.IOException;
           import java.util.*;
 
           public class StrudAntiFreecam extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
-              private static final long FROZEN_THRESHOLD_MS = 4_000L;     // 4s completely frozen underground = possible Freecam scout
-              private static final long SCOUT_WINDOW_MS = 20_000L;        // 20s window after unfreezing
-              private static final long ALERT_COOLDOWN_MS = 8_000L;       // Prevent OP chat spam
-              private static final double MAX_SURVIVAL_REACH = 5.9;       // Max legit reach with slight lag buffer
+              private static final long FROZEN_THRESHOLD_MS = 4_000L;
+              private static final long SCOUT_WINDOW_MS = 20_000L;
+              private static final long ALERT_COOLDOWN_MS = 4_000L;
+              private static final double MAX_SURVIVAL_REACH = 5.9;
 
+              private File baitFile;
               private final Map<UUID, PlayerTracker> trackers = new HashMap<>();
               private final Set<UUID> mutedOps = new HashSet<>();
+              private final Map<String, Material> baitBlocks = new HashMap<>(); // key -> original block material (for auto-cleanup)
+
+              private static final Set<Material> SOLID_ROCK = EnumSet.of(
+                      Material.STONE, Material.DEEPSLATE, Material.NETHERRACK,
+                      Material.ANDESITE, Material.DIORITE, Material.GRANITE, Material.TUFF
+              );
 
               private static final Set<Material> VALUABLE_ORES = EnumSet.of(
                       Material.DIAMOND_ORE, Material.DEEPSLATE_DIAMOND_ORE,
@@ -127,14 +139,25 @@ jobs:
                       Material.SPAWNER, Material.HOPPER, Material.DISPENSER, Material.DROPPER
               );
 
+              private static final BlockFace[] SIX_FACES = {
+                      BlockFace.UP, BlockFace.DOWN, BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST
+              };
+
               @Override
               public void onEnable() {
+                  this.baitFile = new File(getDataFolder(), "baits.yml");
+                  loadBaits();
                   getServer().getPluginManager().registerEvents(this, this);
                   if (getCommand("antifreecam") != null) {
                       getCommand("antifreecam").setExecutor(this);
                       getCommand("antifreecam").setTabCompleter(this);
                   }
-                  getLogger().info("StrudAntiFreecam v1.0.0 enabled — OP-only Freecam & X-Ray alerts active.");
+                  getLogger().info("StrudAntiFreecam v4.0.0 (Pure Freecam & Base-Finder Edition) enabled.");
+              }
+
+              @Override
+              public void onDisable() {
+                  saveBaits();
               }
 
               // ==================== 1. FROZEN BODY (FREECAM SCOUT) TRACKING ====================
@@ -148,14 +171,12 @@ jobs:
                   Location to = event.getTo();
                   boolean moved = from.getX() != to.getX() || from.getY() != to.getY() || from.getZ() != to.getZ()
                           || Math.abs(from.getYaw() - to.getYaw()) > 0.5f || Math.abs(from.getPitch() - to.getPitch()) > 0.5f;
-
                   if (!moved) return;
 
                   PlayerTracker tr = getTracker(p.getUniqueId());
                   long now = System.currentTimeMillis();
                   long frozenDuration = now - tr.lastMoveMs;
 
-                  // If player was completely frozen underground for >= 4s and suddenly moved/turned
                   if (tr.lastMoveMs > 0 && frozenDuration >= FROZEN_THRESHOLD_MS && p.getLocation().getY() < 55) {
                       tr.lastFrozenEndMs = now;
                       tr.lastFrozenDurationMs = frozenDuration;
@@ -164,9 +185,9 @@ jobs:
                   tr.lastMoveMs = now;
               }
 
-              // ==================== 2. THROUGH-WALL / REACH FREECAM INTERACT CHECK ====================
+              // ==================== 2. CONTAINER INTERACT: BAIT, THROUGH-WALL, STASH RATE ====================
 
-              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onInteract(PlayerInteractEvent event) {
                   Player p = event.getPlayer();
                   if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
@@ -174,22 +195,39 @@ jobs:
                   Block target = event.getClickedBlock();
                   if (target == null) return;
 
-                  boolean isContainer = isBaseContainer(target.getType());
-                  if (!isContainer) return;
+                  String key = blockKey(target);
+                  if (baitBlocks.containsKey(key)) {
+                      event.setCancelled(true);
+                      triggerConfirmedBait(p, target, "Opened sealed OP decoy " + formatMat(target.getType()));
+                      return;
+                  }
 
-                  checkLineOfSightAndReach(p, target, "FREECAM INTERACT (Container through wall/reach)");
+                  if (!isBaseContainer(target.getType())) return;
+
+                  if (checkLineOfSightAndReach(p, target, "FREECAM INTERACT (Container through wall/reach)")) {
+                      event.setCancelled(true);
+                      return;
+                  }
+
+                  if (target.getY() < 55) {
+                      trackUndergroundStash(p, target);
+                  }
               }
 
-              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              // ==================== 3. BLOCK PLACE: THROUGH-WALL / REACH ====================
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onBlockPlace(BlockPlaceEvent event) {
                   Player p = event.getPlayer();
                   if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
-                  checkLineOfSightAndReach(p, event.getBlockPlaced(), "FREECAM PLACE (Through wall/reach)");
+                  if (checkLineOfSightAndReach(p, event.getBlockPlaced(), "FREECAM PLACE (Through wall/reach)")) {
+                      event.setCancelled(true);
+                  }
               }
 
-              // ==================== 3. BLOCK BREAK: FREECAM REACH + SCOUT-TO-ORE + X-RAY ====================
+              // ==================== 4. BLOCK BREAK: BAIT, REACH, SCOUT-TO-LOOT, X-RAY ====================
 
-              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onBlockBreak(BlockBreakEvent event) {
                   Player p = event.getPlayer();
                   if (p.isOp() || p.getGameMode() != GameMode.SURVIVAL) return;
@@ -199,54 +237,135 @@ jobs:
                   PlayerTracker tr = getTracker(p.getUniqueId());
                   long now = System.currentTimeMillis();
 
-                  // Check A: Breaking through solid walls or impossible reach
-                  checkLineOfSightAndReach(p, block, "FREECAM BREAK (Through wall/reach)");
+                  // A. Check if they dug directly into a buried OP bait trap
+                  Block hitBait = findTouchingBait(block);
+                  if (hitBait != null) {
+                      if (hitBait.equals(block)) event.setCancelled(true);
+                      triggerConfirmedBait(p, hitBait, "Dug straight into sealed OP decoy trap!");
+                      return;
+                  }
 
-                  // Only run underground X-Ray / Freecam-Scout heuristics below Y=55
+                  // B. Through-wall / impossible reach break
+                  if (checkLineOfSightAndReach(p, block, "FREECAM BREAK (Through wall/reach)")) {
+                      event.setCancelled(true);
+                      return;
+                  }
+
                   if (block.getY() >= 55) return;
 
-                  tr.recentStoneMined++;
-
-                  // Check B: Valuable ore mining (Diamonds / Ancient Debris / Emeralds)
+                  // C. Valuable Ore / X-Ray & Freecam-Scout -> Ore
                   if (VALUABLE_ORES.contains(type)) {
-                      // Count as a new vein if > 4 blocks away from last ore
                       boolean newVein = tr.lastOreLoc == null
                               || !tr.lastOreLoc.getWorld().equals(block.getWorld())
                               || tr.lastOreLoc.distanceSquared(block.getLocation()) > 16.0;
 
                       if (newVein) {
                           tr.recentOreVeins.add(now);
-                          tr.recentOreVeins.removeIf(ts -> now - ts > 300_000L); // 5-minute rolling window
+                          tr.recentOreVeins.removeIf(ts -> now - ts > 300_000L);
                           tr.lastOreLoc = block.getLocation();
 
-                          // Freecam Scout -> Immediate Ore Vein
                           if (now - tr.lastFrozenEndMs <= SCOUT_WINDOW_MS) {
                               tr.suspicionScore += 3;
                               flagOps(p, "FREECAM / X-RAY",
-                                      "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then immediately mined " + formatMat(type)
-                                              + " (VL: " + tr.suspicionScore + ")");
+                                      "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then mined " + formatMat(type)
+                                              + " (VL: " + tr.suspicionScore + ")", false);
                               tr.lastFrozenEndMs = 0L;
                           } else if (tr.recentOreVeins.size() >= 4) {
-                              // 4+ separate diamond/debris veins in 5 minutes
                               tr.suspicionScore += 2;
                               flagOps(p, "X-RAY",
                                       "Mined " + tr.recentOreVeins.size() + " separate " + formatMat(type) + " veins in 5m"
-                                              + " (VL: " + tr.suspicionScore + ")");
+                                              + " (VL: " + tr.suspicionScore + ")", false);
                           }
                       }
                   }
 
-                  // Check C: Digging into hidden underground chests / spawners / shulkers right after freezing
-                  if (isBaseContainer(type) && (now - tr.lastFrozenEndMs <= SCOUT_WINDOW_MS)) {
-                      tr.suspicionScore += 4;
-                      flagOps(p, "FREECAM BASE-FINDER",
-                              "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then broke " + formatMat(type)
-                                      + " (VL: " + tr.suspicionScore + ")");
-                      tr.lastFrozenEndMs = 0L;
+                  // D. Breaking underground chests / shulkers / spawners
+                  if (isBaseContainer(type)) {
+                      trackUndergroundStash(p, block);
+                      if (now - tr.lastFrozenEndMs <= SCOUT_WINDOW_MS) {
+                          tr.suspicionScore += 5;
+                          flagOps(p, "FREECAM BASE-FINDER",
+                                  "Froze for " + (tr.lastFrozenDurationMs / 1000L) + "s underground, then dug into " + formatMat(type)
+                                          + " (VL: " + tr.suspicionScore + ")", true);
+                          tr.lastFrozenEndMs = 0L;
+                      }
                   }
               }
 
-              private void checkLineOfSightAndReach(Player p, Block target, String reason) {
+              private void trackUndergroundStash(Player p, Block block) {
+                  PlayerTracker tr = getTracker(p.getUniqueId());
+                  long now = System.currentTimeMillis();
+                  Location loc = block.getLocation();
+
+                  // Ignore containers within 15 blocks of an already-counted stash
+                  tr.recentStashes.removeIf(s -> now - s.timestampMs > 600_000L);
+                  for (StashHit s : tr.recentStashes) {
+                      if (s.loc.getWorld().equals(loc.getWorld()) && s.loc.distanceSquared(loc) <= 225.0) {
+                          return;
+                      }
+                  }
+
+                  tr.recentStashes.add(new StashHit(loc, now));
+                  if (tr.recentStashes.size() >= 3) {
+                      tr.suspicionScore += 4;
+                      flagOps(p, "SUSPICIOUS LOOT-FINDER (ESP / FREECAM)",
+                              "Found " + tr.recentStashes.size() + " separate underground stashes in 10m! (VL: " + tr.suspicionScore + ")", true);
+                  }
+              }
+
+              private void triggerConfirmedBait(Player p, Block baitBlock, String details) {
+                  PlayerTracker tr = getTracker(p.getUniqueId());
+                  tr.suspicionScore += 15;
+                  String key = blockKey(baitBlock);
+                  Material restore = baitBlocks.remove(key);
+                  saveBaits();
+
+                  // Restore original stone/rock if it was an auto-deployed trap so they get zero loot
+                  if (restore != null && restore != Material.AIR) {
+                      baitBlock.setType(restore, false);
+                  }
+
+                  flagOps(p, "100% CONFIRMED FREECAM / BASE-FINDER",
+                          details + " (VL: " + tr.suspicionScore + ")", true);
+              }
+
+              // ==================== AUTO-DEPLOYED BURIED TRAP (/afc trap <player>) ====================
+
+              private Block deployBuriedTrapNear(Player target) {
+                  Location base = target.getLocation();
+                  World world = base.getWorld();
+                  Random rng = new Random();
+
+                  for (int attempt = 0; attempt < 80; attempt++) {
+                      double angle = rng.nextDouble() * Math.PI * 2.0;
+                      double dist = 14.0 + rng.nextDouble() * 8.0; // 14-22 blocks away
+                      int x = base.getBlockX() + (int) Math.round(Math.cos(angle) * dist);
+                      int z = base.getBlockZ() + (int) Math.round(Math.sin(angle) * dist);
+                      int y = Math.max(world.getMinHeight() + 6, Math.min(50, base.getBlockY() + rng.nextInt(11) - 5));
+
+                      Block candidate = world.getBlockAt(x, y, z);
+                      if (!SOLID_ROCK.contains(candidate.getType())) continue;
+
+                      // Ensure all 6 adjacent blocks are completely solid rock (zero cave/air exposure)
+                      boolean fullySealed = true;
+                      for (BlockFace face : SIX_FACES) {
+                          if (!candidate.getRelative(face).getType().isOccluding()) {
+                              fullySealed = false;
+                              break;
+                          }
+                      }
+                      if (!fullySealed) continue;
+
+                      Material original = candidate.getType();
+                      candidate.setType(Material.CHEST, false);
+                      baitBlocks.put(blockKey(candidate), original);
+                      saveBaits();
+                      return candidate;
+                  }
+                  return null;
+              }
+
+              private boolean checkLineOfSightAndReach(Player p, Block target, String reason) {
                   Location eye = p.getEyeLocation();
                   Location center = target.getLocation().add(0.5, 0.5, 0.5);
                   double dist = eye.distance(center);
@@ -254,8 +373,8 @@ jobs:
                   if (dist > MAX_SURVIVAL_REACH) {
                       PlayerTracker tr = getTracker(p.getUniqueId());
                       tr.suspicionScore += 5;
-                      flagOps(p, reason, "Distance: " + String.format(Locale.US, "%.1f", dist) + " blocks (VL: " + tr.suspicionScore + ")");
-                      return;
+                      flagOps(p, reason, "Distance: " + String.format(Locale.US, "%.1f", dist) + " blocks (VL: " + tr.suspicionScore + ")", true);
+                      return true;
                   }
 
                   if (dist > 2.2) {
@@ -266,22 +385,45 @@ jobs:
                           if (blocker.isOccluding() && blocker.isSolid()) {
                               PlayerTracker tr = getTracker(p.getUniqueId());
                               tr.suspicionScore += 5;
-                              flagOps(p, reason, "Blocked by " + formatMat(blocker) + " (VL: " + tr.suspicionScore + ")");
+                              flagOps(p, reason, "Blocked by " + formatMat(blocker) + " (VL: " + tr.suspicionScore + ")", true);
+                              return true;
                           }
                       }
                   }
+                  return false;
               }
 
               private boolean isBaseContainer(Material mat) {
                   return BASE_CONTAINERS.contains(mat) || mat.name().endsWith("SHULKER_BOX");
               }
 
-              // ==================== OP-ONLY ALERT SYSTEM ====================
+              private String blockKey(Block b) {
+                  return b.getWorld().getName() + ":" + b.getX() + ":" + b.getY() + ":" + b.getZ();
+              }
 
-              private void flagOps(Player suspect, String category, String details) {
+              private Block findTouchingBait(Block b) {
+                  if (baitBlocks.isEmpty()) return null;
+                  World w = b.getWorld();
+                  String wName = w.getName();
+                  for (int dx = -1; dx <= 1; dx++) {
+                      for (int dy = -1; dy <= 1; dy++) {
+                          for (int dz = -1; dz <= 1; dz++) {
+                              int bx = b.getX() + dx, by = b.getY() + dy, bz = b.getZ() + dz;
+                              if (baitBlocks.containsKey(wName + ":" + bx + ":" + by + ":" + bz)) {
+                                  return w.getBlockAt(bx, by, bz);
+                              }
+                          }
+                      }
+                  }
+                  return null;
+              }
+
+              // ==================== OP-ONLY ALERTS ====================
+
+              private void flagOps(Player suspect, String category, String details, boolean bypassCooldown) {
                   PlayerTracker tr = getTracker(suspect.getUniqueId());
                   long now = System.currentTimeMillis();
-                  if (now - tr.lastAlertMs < ALERT_COOLDOWN_MS) return;
+                  if (!bypassCooldown && (now - tr.lastAlertMs < ALERT_COOLDOWN_MS)) return;
                   tr.lastAlertMs = now;
 
                   Location loc = suspect.getLocation();
@@ -299,7 +441,7 @@ jobs:
                   for (Player online : Bukkit.getOnlinePlayers()) {
                       if (online.isOp() && !mutedOps.contains(online.getUniqueId())) {
                           online.sendMessage(alert);
-                          online.playSound(online.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.8f);
+                          online.playSound(online.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.85f, 1.8f);
                       }
                   }
                   getLogger().warning("[FLAG] " + suspect.getName() + " | " + category + " | " + details + " | " + coords);
@@ -314,10 +456,46 @@ jobs:
                       return true;
                   }
                   if (args.length == 0) {
-                      p.sendMessage(Component.text("Usage: /antifreecam <toggle|check> [player]", NamedTextColor.YELLOW));
+                      p.sendMessage(Component.text("Usage: /afc <trap|bait|clearbait|check|toggle|reset> [player]", NamedTextColor.YELLOW));
                       return true;
                   }
                   switch (args[0].toLowerCase(Locale.ROOT)) {
+                      case "trap" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("Usage: /afc trap <player>", NamedTextColor.YELLOW));
+                              return true;
+                          }
+                          Player target = Bukkit.getPlayerExact(args[1]);
+                          if (target == null) {
+                              p.sendMessage(Component.text("Player not online.", NamedTextColor.RED));
+                              return true;
+                          }
+                          Block placed = deployBuriedTrapNear(target);
+                          if (placed == null) {
+                              p.sendMessage(Component.text("[AntiFreecam] Could not find solid underground rock near " + target.getName() + " (they may be in open air).", NamedTextColor.RED));
+                              return true;
+                          }
+                          p.sendMessage(Component.text("[AntiFreecam] Buried a 100% sealed decoy Chest at "
+                                  + placed.getX() + ", " + placed.getY() + ", " + placed.getZ()
+                                  + " near " + target.getName() + "! If they dig to it, you will be pinged instantly.", NamedTextColor.GREEN));
+                      }
+                      case "bait" -> {
+                          Block target = p.getTargetBlockExact(6);
+                          if (target == null || target.getType().isAir()) {
+                              p.sendMessage(Component.text("[AntiFreecam] Look at a hidden chest, spawner, or shulker within 6 blocks.", NamedTextColor.RED));
+                              return true;
+                          }
+                          baitBlocks.put(blockKey(target), Material.AIR);
+                          saveBaits();
+                          p.sendMessage(Component.text("[AntiFreecam] Marked " + formatMat(target.getType()) + " at "
+                                  + target.getX() + ", " + target.getY() + ", " + target.getZ() + " as a persistent BAIT TRAP!", NamedTextColor.GREEN));
+                      }
+                      case "clearbait" -> {
+                          int count = baitBlocks.size();
+                          baitBlocks.clear();
+                          saveBaits();
+                          p.sendMessage(Component.text("[AntiFreecam] Cleared " + count + " bait traps.", NamedTextColor.YELLOW));
+                      }
                       case "toggle" -> {
                           if (mutedOps.remove(p.getUniqueId())) {
                               p.sendMessage(Component.text("[AntiFreecam] OP alerts ENABLED.", NamedTextColor.GREEN));
@@ -326,9 +504,22 @@ jobs:
                               p.sendMessage(Component.text("[AntiFreecam] OP alerts MUTED.", NamedTextColor.YELLOW));
                           }
                       }
+                      case "reset" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("Usage: /afc reset <player>", NamedTextColor.YELLOW));
+                              return true;
+                          }
+                          Player target = Bukkit.getPlayerExact(args[1]);
+                          if (target == null) {
+                              p.sendMessage(Component.text("Player not online.", NamedTextColor.RED));
+                              return true;
+                          }
+                          trackers.remove(target.getUniqueId());
+                          p.sendMessage(Component.text("[AntiFreecam] Reset suspicion VL for " + target.getName() + ".", NamedTextColor.GREEN));
+                      }
                       case "check" -> {
                           if (args.length < 2) {
-                              p.sendMessage(Component.text("Usage: /antifreecam check <player>", NamedTextColor.YELLOW));
+                              p.sendMessage(Component.text("Usage: /afc check <player>", NamedTextColor.YELLOW));
                               return true;
                           }
                           Player target = Bukkit.getPlayerExact(args[1]);
@@ -340,9 +531,10 @@ jobs:
                           p.sendMessage(Component.text("✦ AntiFreecam Report: " + target.getName(), NamedTextColor.RED, TextDecoration.BOLD));
                           p.sendMessage(Component.text("  • Suspicion VL: " + tr.suspicionScore, NamedTextColor.YELLOW));
                           p.sendMessage(Component.text("  • Underground Frozen-Scouts: " + tr.frozenScoutCount, NamedTextColor.GRAY));
+                          p.sendMessage(Component.text("  • Separate Underground Stashes (10m): " + tr.recentStashes.size(), NamedTextColor.LIGHT_PURPLE));
                           p.sendMessage(Component.text("  • Valuable Ore Veins (5m): " + tr.recentOreVeins.size(), NamedTextColor.AQUA));
                       }
-                      default -> p.sendMessage(Component.text("Usage: /antifreecam <toggle|check> [player]", NamedTextColor.YELLOW));
+                      default -> p.sendMessage(Component.text("Usage: /afc <trap|bait|clearbait|check|toggle|reset> [player]", NamedTextColor.YELLOW));
                   }
                   return true;
               }
@@ -352,8 +544,10 @@ jobs:
                   if (!(sender instanceof Player p) || !p.isOp()) return List.of();
                   List<String> out = new ArrayList<>();
                   if (args.length == 1) {
-                      for (String s : List.of("toggle", "check")) if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
-                  } else if (args.length == 2 && args[0].equalsIgnoreCase("check")) {
+                      for (String s : List.of("trap", "bait", "clearbait", "check", "toggle", "reset")) {
+                          if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
+                      }
+                  } else if (args.length == 2 && (args[0].equalsIgnoreCase("trap") || args[0].equalsIgnoreCase("check") || args[0].equalsIgnoreCase("reset"))) {
                       for (Player online : Bukkit.getOnlinePlayers()) {
                           if (online.getName().toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(online.getName());
                       }
@@ -364,6 +558,25 @@ jobs:
               @EventHandler
               public void onQuit(PlayerQuitEvent event) {
                   trackers.remove(event.getPlayer().getUniqueId());
+              }
+
+              private void loadBaits() {
+                  baitBlocks.clear();
+                  if (!baitFile.exists()) return;
+                  YamlConfiguration cfg = YamlConfiguration.loadConfiguration(baitFile);
+                  for (String key : cfg.getKeys(false)) {
+                      Material mat = Material.matchMaterial(cfg.getString(key, "AIR"));
+                      baitBlocks.put(key, mat != null ? mat : Material.AIR);
+                  }
+              }
+
+              private void saveBaits() {
+                  getDataFolder().mkdirs();
+                  YamlConfiguration cfg = new YamlConfiguration();
+                  for (Map.Entry<String, Material> e : baitBlocks.entrySet()) {
+                      cfg.set(e.getKey(), e.getValue().name());
+                  }
+                  try { cfg.save(baitFile); } catch (IOException ignored) {}
               }
 
               private PlayerTracker getTracker(UUID uuid) {
@@ -378,6 +591,8 @@ jobs:
                   return sb.toString().trim();
               }
 
+              private record StashHit(Location loc, long timestampMs) {}
+
               private static class PlayerTracker {
                   long lastMoveMs = System.currentTimeMillis();
                   long lastFrozenEndMs = 0L;
@@ -385,9 +600,9 @@ jobs:
                   long lastAlertMs = 0L;
                   int frozenScoutCount = 0;
                   int suspicionScore = 0;
-                  int recentStoneMined = 0;
                   Location lastOreLoc = null;
                   final List<Long> recentOreVeins = new ArrayList<>();
+                  final List<StashHit> recentStashes = new ArrayList<>();
               }
           }
           EOF
@@ -398,5 +613,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudAntiFreecam-1.0.0
-          path: target/StrudAntiFreecam-1.0.0.jar
+          name: StrudAntiFreecam-4.0.0
+          path: target/StrudAntiFreecam-4.0.0.jar
